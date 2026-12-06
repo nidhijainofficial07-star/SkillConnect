@@ -137,84 +137,130 @@ function useStoreImpl() {
   );
 
 
-  const syncSupabaseUser = useCallback(
-    (input: {
-      id: string;
-      name: string;
-      email: string;
-      phone: string;
-      city: string;
-      emailVerified: boolean;
-      preferredMode: "customer" | "provider";
-      roles: { customer: boolean; provider: boolean; admin: boolean };
-      remember?: boolean;
-    }) => {
-      mutate((d) => {
-        let user = d.users.find((u) => u.id === input.id);
+  
+const syncSupabaseUser = useCallback(
+  (input: {
+    id: string;
+    name: string;
+    email: string;
+    phone: string;
+    city: string;
+    emailVerified: boolean;
+    preferredMode: "customer" | "provider";
+    roles: { customer: boolean; provider: boolean; admin: boolean };
+    remember?: boolean;
+  }) => {
+    mutate((d) => {
+      let user = d.users.find((u) => u.id === input.id);
 
-        if (!user) {
-          user = {
-            id: input.id,
-            name: input.name,
-            email: input.email,
-            phone: input.phone,
-            password: "",
-            city: input.city || "Pune",
-            createdAt: nowIso(),
-            emailVerified: input.emailVerified,
-            phoneVerified: false,
-            roles: input.roles,
-            preferredMode: input.preferredMode,
-            addresses: [],
-            status: "active",
-            notificationPrefs: {
-              booking: true,
-              quotation: true,
-              payment: true,
-              message: true,
-              review: true,
-              system: true,
-            },
-            privacy: {
-              showLastName: true,
-              shareActivity: false,
-            },
-          };
-
-          d.users.push(user);
-
-          notify(d, {
-            userId: user.id,
-            audience: "customer",
-            category: "system",
-            title: "Welcome to SkillConnect",
-            body: "Your account is ready.",
-          });
-        } else {
-          user.name = input.name;
-          user.email = input.email;
-          user.phone = input.phone;
-          user.city = input.city || user.city;
-          user.emailVerified = input.emailVerified;
-          user.roles = input.roles;
-          user.preferredMode = input.preferredMode;
-        }
-
-        const mode: Mode = input.roles.admin
-          ? "admin"
-          : input.preferredMode === "provider" && input.roles.provider
-            ? "provider"
-            : "customer";
-
-        d.session = {
-          userId: input.id,
-          mode,
-          remember: input.remember ?? true,
+      if (!user) {
+        user = {
+          id: input.id,
+          name: input.name,
+          email: input.email,
+          phone: input.phone,
+          password: "",
+          city: input.city || "Pune",
+          createdAt: nowIso(),
+          emailVerified: input.emailVerified,
+          phoneVerified: false,
+          roles: input.roles,
+          preferredMode: input.preferredMode,
+          addresses: [],
+          status: "active",
+          notificationPrefs: {
+            booking: true,
+            quotation: true,
+            payment: true,
+            message: true,
+            review: true,
+            system: true,
+          },
+          privacy: {
+            showLastName: true,
+            shareActivity: false,
+          },
         };
+
+        d.users.push(user);
+
+        notify(d, {
+          userId: user.id,
+          audience: "customer",
+          category: "system",
+          title: "Welcome to SkillConnect",
+          body: "Your account is ready.",
+        });
+      } else {
+        user.name = input.name;
+        user.email = input.email;
+        user.phone = input.phone;
+        user.city = input.city || user.city;
+        user.emailVerified = input.emailVerified;
+        user.roles = input.roles;
+        user.preferredMode = input.preferredMode;
+      }
+
+      const mode: Mode = input.roles.admin
+        ? "admin"
+        : input.preferredMode === "provider" && input.roles.provider
+          ? "provider"
+          : "customer";
+
+      d.session = {
+        userId: input.id,
+        mode,
+        remember: input.remember ?? true,
+      };
+    });
+
+    // Restore the provider profile if it is missing from local state.
+    const providerAlreadyLoaded = stateRef.current.providers.some(
+      (p) => p.userId === input.id,
+    );
+
+    if (input.roles.provider && !providerAlreadyLoaded) {
+      void (async () => {
+        const { data, error } = await supabase
+          .from("providers")
+          .select("id, user_id, profile_data")
+          .eq("user_id", input.id)
+          .maybeSingle();
+
+        if (error) throw error;
+        if (!data?.profile_data) return;
+
+        const savedProvider = data.profile_data as Provider;
+
+        const restoredProvider: Provider = {
+          ...savedProvider,
+          id: data.id,
+          userId: data.user_id,
+          verification: {
+            ...savedProvider.verification,
+            docs: [],
+          },
+        };
+
+        mutate((d) => {
+          const existingIndex = d.providers.findIndex(
+            (p) => p.userId === input.id,
+          );
+
+          if (existingIndex >= 0) {
+            d.providers[existingIndex] = restoredProvider;
+          } else {
+            d.providers.push(restoredProvider);
+          }
+        });
+      })().catch((error) => {
+        console.error("Provider profile restoration failed:", error);
       });
-    },
-    [mutate],
-  );
+    }
+  },
+  [mutate],
+);
+
 
   // ---------------- auth ----------------
   const login = useCallback(
@@ -1128,11 +1174,36 @@ const id = dbProvider?.id ?? existing?.id ?? uid("p");
     [mutate],
   );
 
-  const resetDemo = useCallback(() => {
-    const session = stateRef.current.session;
-    const fresh = makeSeed();
-    setState({ ...fresh, session: session && fresh.users.some((u) => u.id === session.userId) ? session : null });
-  }, []);
+  
+const resetDemo = useCallback(() => {
+  const currentState = stateRef.current;
+  const session = currentState.session;
+
+  // Restore original demo data.
+  const fresh = makeSeed();
+
+  // Preserve real Supabase users and their local profile details.
+  const supabaseUsers = currentState.users.filter(
+    (user) => !fresh.users.some((demoUser) => demoUser.id === user.id),
+  );
+
+  // Preserve real Supabase provider profiles.
+  const supabaseProviders = currentState.providers.filter(
+    (provider) => !fresh.providers.some(
+      (demoProvider) => demoProvider.id === provider.id,
+    ),
+  );
+
+  setState({
+    ...fresh,
+    users: [...fresh.users, ...supabaseUsers],
+    providers: [...fresh.providers, ...supabaseProviders],
+    session,
+  });
+
+  toast.success("Demo data reset successfully.");
+}, []);
+
 
   return {
     state,
